@@ -4,7 +4,8 @@ import {
  Trash2, Loader2, FileText, CheckCircle2,
  AlertCircle, BarChart3, Database,
  Sparkles, Briefcase, ShieldCheck,
- AlertTriangle, User, Linkedin, Mail, Phone, Key, X
+ AlertTriangle, User, Linkedin, Mail, Phone, Key, X,
+ ShieldAlert, Activity, Plus
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
@@ -36,11 +37,10 @@ export default function App() {
  const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard', 'add', 'settings'
  const [viewCandidate, setViewCandidate] = useState(null); // For the details modal
  const [isAnalyzing, setIsAnalyzing] = useState(false);
- const [loadingStep, setLoadingStep] = useState('');
+ const [isVerifyingPhone, setIsVerifyingPhone] = useState(false);
  const [errorText, setErrorText] = useState('');
-  // Form State
- const [candidateName, setCandidateName] = useState('');
- const [resumeText, setResumeText] = useState('');
+  // Bulk Form State
+ const [parseQueue, setParseQueue] = useState([{ id: Date.now(), name: '', text: '', status: 'idle', error: '' }]);
 
 
  // JD Import State
@@ -52,6 +52,7 @@ export default function App() {
 
  // API Key State
  const [groqApiKey, setGroqApiKey] = useState(localStorage.getItem('groqApiKey') || '');
+ const [ipqsApiKey, setIpqsApiKey] = useState(localStorage.getItem('ipqsApiKey') || '');
 
 
  // --- Firebase Auth & Data Fetching ---
@@ -87,6 +88,15 @@ export default function App() {
    );
    return () => unsubscribe();
  }, [user]);
+
+
+ // Keep the modal in sync if a candidate updates (e.g. from IPQS check)
+ useEffect(() => {
+   if (viewCandidate) {
+     const updated = candidates.find(c => c.id === viewCandidate.id);
+     if (updated) setViewCandidate(updated);
+   }
+ }, [candidates]);
 
 
  // --- API Call 1: Score Resume against Criteria ---
@@ -150,7 +160,7 @@ export default function App() {
  };
 
 
- // --- API Call 2: Detect Anomalies & Fraud ---
+ // --- API Call 2: Detect Anomalies & Extract Signals ---
  const analyzeAnomalyWithAI = async (text) => {
    const url = `https://api.groq.com/openai/v1/chat/completions`;
    const prompt = `
@@ -164,7 +174,7 @@ export default function App() {
          "identity": "Verified / Not Found / Suspicious",
          "linkedin": "Verified URL / Missing",
          "email": "Standard / Sketchy domain",
-         "phone": "Present / Missing"
+         "phone": "Extract the EXACT phone number string here (e.g. '+1 555-555-5555'), or write 'Missing' if none exists"
        }
      }
      Resume Text: ${text.substring(0, 8000)}
@@ -226,6 +236,67 @@ export default function App() {
  };
 
 
+ // --- API Call 4: IPQS Phone Verification ---
+ const handleVerifyPhone = async (candidateId, phoneNumber) => {
+   if (!ipqsApiKey) {
+     alert("Please add your IPQualityScore API key in Settings first!");
+     return;
+   }
+  
+   setIsVerifyingPhone(true);
+   try {
+     // 1. Strip all non-numeric characters except the '+' sign
+     const numericPhone = phoneNumber.replace(/[^\d+]/g, '');
+     const cleanPhone = encodeURIComponent(numericPhone);
+    
+     // 2. IPQS standard endpoint format
+     const targetUrl = `https://www.ipqualityscore.com/api/json/phone/${ipqsApiKey.trim()}/${cleanPhone}`;
+    
+     // 3. Use a CORS proxy to bypass browser security blocks for testing
+     const url = `https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`;
+    
+     const response = await fetch(url);
+     const data = await response.json();
+
+
+     if (data.success) {
+       const phoneData = {
+         valid: data.valid,
+         voip: data.VOIP,
+         lineType: data.line_type || 'Unknown',
+         carrier: data.carrier || 'Unknown',
+         fraudScore: data.fraud_score || 0,
+         region: data.region || 'Unknown',
+         country: data.country || 'Unknown',
+         verifiedAt: Date.now()
+       };
+
+
+       const targetCandidate = candidates.find(c => c.id === candidateId);
+       if (!targetCandidate) return;
+
+
+       const updatedCandidate = { ...targetCandidate, phoneData };
+
+
+       if (user && db) {
+         const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'candidates', candidateId);
+         await setDoc(docRef, updatedCandidate); // Triggers onSnapshot to update UI
+       } else {
+         setCandidates(candidates.map(c => c.id === candidateId ? updatedCandidate : c));
+       }
+     } else {
+       alert("IPQS Error: " + data.message);
+     }
+   } catch (err) {
+     console.error("Failed to verify phone:", err);
+     alert("Verification failed. Check your API key or network connection.");
+   } finally {
+     setIsVerifyingPhone(false);
+   }
+ };
+
+
  // --- Handlers ---
  const handleGenerateCriteria = async () => {
    if (!jdText.trim() || !groqApiKey) return;
@@ -250,56 +321,81 @@ export default function App() {
    if (!groqApiKey.trim() || !groqApiKey.startsWith('gsk_')) {
      setErrorText("Valid Groq API Key required. Check Settings."); return;
    }
-   if (!candidateName.trim() || !resumeText.trim()) {
-     setErrorText("Please provide candidate name and resume text."); return;
+  
+   // Check if at least one item is valid
+   const hasValidItems = parseQueue.some(item => item.name.trim() && item.text.trim());
+   if (!hasValidItems) {
+     setErrorText("Please provide at least one candidate name and resume text."); return;
    }
 
 
    setIsAnalyzing(true);
    setErrorText('');
-   setLoadingStep('Running AI Analysis (Criteria & Forensics)...');
 
 
-   try {
-     // Run both inferences in parallel to save time
-     const [criteriaData, anomalyData] = await Promise.all([
-       analyzeCriteriaWithAI(candidateName, resumeText, criteria),
-       analyzeAnomalyWithAI(resumeText)
-     ]);
+   let updatedQueue = [...parseQueue];
+   let allSuccess = true;
 
 
-     const newCandidate = {
-       name: candidateName,
-       dateScreened: Date.now(),
-       overallScore: criteriaData.overallScore,
-       scores: criteriaData.scores,
-       summary: criteriaData.summary,
-       anomaly: anomalyData
-     };
+   for (let i = 0; i < updatedQueue.length; i++) {
+     const currentItem = updatedQueue[i];
+     if (currentItem.status === 'success' || !currentItem.name.trim() || !currentItem.text.trim()) continue;
 
 
-     if (user && db) {
-       const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'candidates', crypto.randomUUID());
-       await setDoc(docRef, newCandidate);
-     } else {
-       setCandidates([{ id: crypto.randomUUID(), ...newCandidate }, ...candidates]);
+     updatedQueue[i].status = 'analyzing';
+     setParseQueue([...updatedQueue]);
+
+
+     try {
+       const [criteriaData, anomalyData] = await Promise.all([
+         analyzeCriteriaWithAI(currentItem.name, currentItem.text, criteria),
+         analyzeAnomalyWithAI(currentItem.text)
+       ]);
+
+
+       const newCandidate = {
+         name: currentItem.name,
+         dateScreened: Date.now(),
+         overallScore: criteriaData.overallScore,
+         scores: criteriaData.scores,
+         summary: criteriaData.summary,
+         anomaly: anomalyData,
+         phoneData: null
+       };
+
+
+       if (user && db) {
+         const docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'candidates', crypto.randomUUID());
+         await setDoc(docRef, newCandidate);
+       } else {
+         setCandidates(prev => [{ id: crypto.randomUUID(), ...newCandidate }, ...prev]);
+       }
+
+
+       updatedQueue[i].status = 'success';
+     } catch (err) {
+       updatedQueue[i].status = 'error';
+       updatedQueue[i].error = err.message;
+       allSuccess = false;
      }
+     setParseQueue([...updatedQueue]);
+   }
 
 
-     setCandidateName('');
-     setResumeText('');
+   setIsAnalyzing(false);
+  
+   if (allSuccess) {
+     // Clear queue and go to dashboard
+     setParseQueue([{ id: Date.now(), name: '', text: '', status: 'idle', error: '' }]);
      setActiveTab('dashboard');
-   } catch (err) {
-     setErrorText("Failed to analyze resume: " + err.message);
-   } finally {
-     setIsAnalyzing(false);
-     setLoadingStep('');
+   } else {
+     setErrorText("Some resumes failed to parse. Check the errors below.");
    }
  };
 
 
  const handleDelete = async (e, id) => {
-   e.stopPropagation(); // Prevent opening modal
+   e.stopPropagation();
    if (user && db) {
      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'candidates', id));
    } else {
@@ -402,6 +498,10 @@ export default function App() {
                      >
                        <td className="py-3 px-4 border-b border-r font-medium text-blue-700 sticky left-0 bg-inherit z-10 flex items-center space-x-1">
                          <span>{candidate.name}</span>
+                         {/* Mini indicator if VOIP detected */}
+                         {candidate.phoneData?.voip && (
+                           <ShieldAlert className="w-3 h-3 text-red-500 ml-1" title="VOIP Detected" />
+                         )}
                        </td>
                        <td className="py-3 px-2 border-b border-r text-center text-slate-500">
                          {new Date(candidate.dateScreened).toLocaleDateString()}
@@ -444,9 +544,18 @@ export default function App() {
        {/* PARSE RESUME TAB */}
        {activeTab === 'add' && (
          <div className="max-w-3xl mx-auto w-full bg-white p-8 rounded-xl shadow-sm border border-slate-200">
-           <div className="flex items-center space-x-3 mb-6">
-             <FileText className="w-6 h-6 text-blue-600" />
-             <h2 className="text-2xl font-bold text-slate-800">Analyze New Candidate</h2>
+           <div className="flex items-center justify-between mb-6">
+             <div className="flex items-center space-x-3">
+               <FileText className="w-6 h-6 text-blue-600" />
+               <h2 className="text-2xl font-bold text-slate-800">Analyze Candidates</h2>
+             </div>
+             <button
+               type="button"
+               onClick={() => setParseQueue([...parseQueue, { id: Date.now(), name: '', text: '', status: 'idle', error: '' }])}
+               className="bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold py-2 px-4 rounded-lg flex items-center gap-2 transition"
+             >
+               <Plus className="w-4 h-4" /> Add Another
+             </button>
            </div>
           
            {!groqApiKey && (
@@ -458,30 +567,70 @@ export default function App() {
 
 
            <form onSubmit={handleAnalyze} className="space-y-6">
-             <div>
-               <label className="block text-sm font-semibold text-slate-700 mb-1">Candidate Name</label>
-               <input
-                 type="text"
-                 value={candidateName}
-                 onChange={(e) => setCandidateName(e.target.value)}
-                 placeholder="e.g. Jane Doe"
-                 className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none transition"
-                 disabled={isAnalyzing}
-               />
-             </div>
+             {parseQueue.map((item, index) => (
+               <div key={item.id} className="p-5 border border-slate-200 rounded-xl bg-slate-50 relative">
+                 {/* Remove Button (only if more than 1 item) */}
+                 {parseQueue.length > 1 && item.status !== 'analyzing' && (
+                   <button
+                     type="button"
+                     onClick={() => setParseQueue(parseQueue.filter(q => q.id !== item.id))}
+                     className="absolute top-4 right-4 text-slate-400 hover:text-red-500 transition p-1"
+                     title="Remove Candidate"
+                   >
+                     <Trash2 className="w-4 h-4" />
+                   </button>
+                 )}
+                
+                 <div className="flex items-center gap-3 mb-4">
+                   <div className="bg-blue-100 text-blue-700 w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold">
+                     {index + 1}
+                   </div>
+                   <h3 className="font-bold text-slate-700">Candidate Details</h3>
+                  
+                   {/* Status Indicators */}
+                   {item.status === 'analyzing' && <span className="flex items-center gap-1 text-blue-600 text-xs font-bold"><Loader2 className="w-3 h-3 animate-spin"/> Processing...</span>}
+                   {item.status === 'success' && <span className="flex items-center gap-1 text-green-600 text-xs font-bold"><CheckCircle2 className="w-3 h-3"/> Complete</span>}
+                   {item.status === 'error' && <span className="flex items-center gap-1 text-red-600 text-xs font-bold"><AlertTriangle className="w-3 h-3"/> Failed</span>}
+                 </div>
 
 
-             <div>
-               <label className="block text-sm font-semibold text-slate-700 mb-1">Paste Resume Text</label>
-               <p className="text-xs text-slate-500 mb-2">The AI will extract criteria metrics AND run forensic anomaly checks.</p>
-               <textarea
-                 value={resumeText}
-                 onChange={(e) => setResumeText(e.target.value)}
-                 placeholder="Paste the raw text of the resume here..."
-                 className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none transition h-64 font-mono text-sm resize-y"
-                 disabled={isAnalyzing}
-               />
-             </div>
+                 <div className="space-y-4">
+                   <div>
+                     <label className="block text-sm font-semibold text-slate-700 mb-1">Candidate Name</label>
+                     <input
+                       type="text"
+                       value={item.name}
+                       onChange={(e) => {
+                         const newQ = [...parseQueue]; newQ[index].name = e.target.value; newQ[index].status = 'idle'; setParseQueue(newQ);
+                       }}
+                       placeholder="e.g. Jane Doe"
+                       className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none transition bg-white"
+                       disabled={item.status === 'analyzing' || item.status === 'success'}
+                     />
+                   </div>
+
+
+                   <div>
+                     <label className="block text-sm font-semibold text-slate-700 mb-1">Paste Resume Text</label>
+                     <textarea
+                       value={item.text}
+                       onChange={(e) => {
+                         const newQ = [...parseQueue]; newQ[index].text = e.target.value; newQ[index].status = 'idle'; setParseQueue(newQ);
+                       }}
+                       placeholder="Paste the raw text of the resume here..."
+                       className="w-full px-4 py-3 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none transition h-40 font-mono text-xs resize-y bg-white"
+                       disabled={item.status === 'analyzing' || item.status === 'success'}
+                     />
+                   </div>
+                  
+                   {item.error && (
+                     <div className="text-red-600 text-xs bg-red-50 p-2 rounded flex items-center gap-2">
+                       <AlertCircle className="w-3 h-3" /> {item.error}
+                     </div>
+                   )}
+                 </div>
+               </div>
+             ))}
 
 
              {errorText && (
@@ -495,13 +644,13 @@ export default function App() {
              <div className="flex justify-end pt-4 border-t border-slate-100">
                <button
                  type="submit"
-                 disabled={isAnalyzing || !candidateName || !resumeText || !groqApiKey}
+                 disabled={isAnalyzing || !groqApiKey || !parseQueue.some(item => item.name.trim() && item.text.trim())}
                  className="bg-blue-600 hover:bg-blue-700 text-white font-medium py-2.5 px-6 rounded-lg transition shadow-sm flex items-center space-x-2 disabled:opacity-50 disabled:cursor-not-allowed"
                >
                  {isAnalyzing ? (
-                   <><Loader2 className="w-5 h-5 animate-spin" /><span>{loadingStep || 'Analyzing...'}</span></>
+                   <><Loader2 className="w-5 h-5 animate-spin" /><span>Processing Queue...</span></>
                  ) : (
-                   <><CheckCircle2 className="w-5 h-5" /><span>Run Dual Analysis</span></>
+                   <><CheckCircle2 className="w-5 h-5" /><span>Run Analysis ({parseQueue.filter(item => item.name.trim() && item.text.trim() && item.status !== 'success').length})</span></>
                  )}
                </button>
              </div>
@@ -513,38 +662,65 @@ export default function App() {
        {/* SETTINGS TAB */}
        {activeTab === 'settings' && (
          <div className="max-w-3xl mx-auto w-full bg-white p-8 rounded-xl shadow-sm border border-slate-200">
-           <div className="flex items-center space-x-3 mb-6">
+           <div className="flex items-center space-x-3 mb-6 border-b pb-4 border-slate-100">
              <Settings className="w-6 h-6 text-slate-600" />
-             <h2 className="text-2xl font-bold text-slate-800">Settings & Criteria</h2>
+             <h2 className="text-2xl font-bold text-slate-800">Settings & API Keys</h2>
            </div>
 
 
-           <div className="mb-8 p-5 bg-slate-50 border border-slate-200 rounded-lg">
-             <h3 className="text-sm font-bold text-slate-800 mb-1 flex items-center gap-2"><Key className="w-4 h-4 text-slate-500"/> Groq API Key</h3>
-             <p className="text-xs text-slate-500 mb-3">Required to run Llama-3. Get a free key from <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" className="text-blue-500 hover:underline">console.groq.com</a>.</p>
-             <input
-               type="password"
-               value={groqApiKey}
-               onChange={(e) => {
-                 setGroqApiKey(e.target.value);
-                 localStorage.setItem('groqApiKey', e.target.value);
-               }}
-               placeholder="gsk_..."
-               className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
-             />
+           <div className="grid md:grid-cols-2 gap-6 mb-8">
+             {/* Groq Settings */}
+             <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl">
+               <h3 className="text-sm font-bold text-slate-800 mb-1 flex items-center gap-2">
+                 <Key className="w-4 h-4 text-slate-500"/> Groq API Key <span className="text-[10px] bg-red-100 text-red-600 px-2 py-0.5 rounded font-bold ml-auto">REQUIRED</span>
+               </h3>
+               <p className="text-xs text-slate-500 mb-3 leading-relaxed">Required to run the Llama-3 AI. Get a free key from <a href="https://console.groq.com/keys" target="_blank" rel="noreferrer" className="text-blue-500 hover:underline">console.groq.com</a>.</p>
+               <input
+                 type="password"
+                 value={groqApiKey}
+                 onChange={(e) => {
+                   setGroqApiKey(e.target.value);
+                   localStorage.setItem('groqApiKey', e.target.value);
+                 }}
+                 placeholder="gsk_..."
+                 className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
+               />
+             </div>
+
+
+             {/* IPQS Settings */}
+             <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl">
+               <h3 className="text-sm font-bold text-slate-800 mb-1 flex items-center gap-2">
+                 <Activity className="w-4 h-4 text-slate-500"/> IPQualityScore API Key <span className="text-[10px] bg-slate-200 text-slate-500 px-2 py-0.5 rounded font-bold ml-auto">OPTIONAL</span>
+               </h3>
+               <p className="text-xs text-slate-500 mb-3 leading-relaxed">Required to verify phone numbers & detect VOIP. Get 5k free credits at <a href="https://www.ipqualityscore.com" target="_blank" rel="noreferrer" className="text-blue-500 hover:underline">ipqualityscore.com</a>.</p>
+               <input
+                 type="password"
+                 value={ipqsApiKey}
+                 onChange={(e) => {
+                   setIpqsApiKey(e.target.value);
+                   localStorage.setItem('ipqsApiKey', e.target.value);
+                 }}
+                 placeholder="Enter IPQS Key..."
+                 className="w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none font-mono text-sm"
+               />
+             </div>
            </div>
+
+
+           <h2 className="text-xl font-bold text-slate-800 mb-4 border-b pb-2">Scoring Criteria</h2>
 
 
            <div className="mb-8 p-5 bg-indigo-50 border border-indigo-100 rounded-xl">
              <div className="flex justify-between items-center cursor-pointer" onClick={() => setShowJdInput(!showJdInput)}>
                <div className="flex items-center space-x-2">
                  <Sparkles className="w-5 h-5 text-indigo-600" />
-                 <h3 className="font-bold text-indigo-900">Auto-Generate Criteria from JD</h3>
+                 <h3 className="font-bold text-indigo-900">Auto-Generate Criteria from Job Description</h3>
                </div>
                <ChevronRight className={`w-5 h-5 text-indigo-400 transition-transform ${showJdInput ? 'rotate-90' : ''}`} />
              </div>
              {showJdInput && (
-               <div className="mt-4 space-y-3">
+               <div className="mt-4 space-y-3 border-t border-indigo-100 pt-4">
                  <textarea
                    value={jdText}
                    onChange={(e) => setJdText(e.target.value)}
@@ -612,7 +788,10 @@ export default function App() {
           
            <div className="sticky top-0 bg-white border-b border-slate-100 p-5 flex justify-between items-center z-10">
              <div>
-               <h2 className="text-2xl font-bold text-slate-800">{viewCandidate.name}</h2>
+               <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2">
+                 {viewCandidate.name}
+                 {viewCandidate.phoneData?.voip && <ShieldAlert className="w-5 h-5 text-red-500" title="VOIP Detected"/>}
+               </h2>
                <p className="text-sm text-slate-500">Analyzed on {new Date(viewCandidate.dateScreened).toLocaleDateString()}</p>
              </div>
              <button onClick={() => setViewCandidate(null)} className="p-2 hover:bg-slate-100 rounded-full transition">
@@ -675,7 +854,7 @@ export default function App() {
                </div>
 
 
-               {/* Right: Anomaly Details */}
+               {/* Right: Anomaly & Signal Details */}
                {viewCandidate.anomaly && (
                  <div className="space-y-8">
                    <div>
@@ -685,7 +864,7 @@ export default function App() {
                          const isPositive = String(driver.score).includes('-');
                          return (
                            <li key={idx} className="flex gap-3 text-sm items-start bg-white border border-slate-100 p-2.5 rounded-lg shadow-sm">
-                             <span className={`font-bold px-2 py-0.5 rounded text-xs ${isPositive ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{driver.score}</span>
+                             <span className={`font-bold px-2 py-0.5 rounded text-xs flex-shrink-0 ${isPositive ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>{driver.score}</span>
                              <span className="text-slate-600 pt-0.5 leading-tight">{driver.reason}</span>
                            </li>
                          );
@@ -700,7 +879,60 @@ export default function App() {
                         <SignalBox icon={<User className="w-4 h-4"/>} label="Identity" value={viewCandidate.anomaly.signalVerification?.identity} />
                         <SignalBox icon={<Linkedin className="w-4 h-4"/>} label="LinkedIn" value={viewCandidate.anomaly.signalVerification?.linkedin} />
                         <SignalBox icon={<Mail className="w-4 h-4"/>} label="Email" value={viewCandidate.anomaly.signalVerification?.email} />
-                        <SignalBox icon={<Phone className="w-4 h-4"/>} label="Phone" value={viewCandidate.anomaly.signalVerification?.phone} />
+                       
+                        {/* Interactive Phone Signal Box */}
+                        <div className="col-span-2 md:col-span-1 bg-white border border-slate-100 p-3 rounded-lg shadow-sm text-sm">
+                          <div className="flex items-center justify-between mb-1">
+                            <div className="flex items-center gap-2 text-slate-700">
+                              <Phone className="w-4 h-4" /> <span className="font-semibold">Phone</span>
+                            </div>
+                           
+                            {/* Show VERIFY button if it has a phone number but no IPQS data yet */}
+                            {viewCandidate.anomaly.signalVerification?.phone &&
+                             viewCandidate.anomaly.signalVerification.phone.toLowerCase() !== 'missing' &&
+                             !viewCandidate.phoneData && (
+                              <button
+                                onClick={() => handleVerifyPhone(viewCandidate.id, viewCandidate.anomaly.signalVerification.phone)}
+                                disabled={isVerifyingPhone}
+                                className="text-[10px] bg-blue-100 text-blue-700 hover:bg-blue-200 px-2 py-1 rounded font-bold flex items-center gap-1 transition"
+                              >
+                                {isVerifyingPhone ? <Loader2 className="w-3 h-3 animate-spin"/> : <ShieldCheck className="w-3 h-3"/>}
+                                {isVerifyingPhone ? 'Checking...' : 'Check IPQS'}
+                              </button>
+                            )}
+                          </div>
+                         
+                          <div className="text-slate-600 text-xs font-mono leading-tight mb-2 truncate">
+                            {viewCandidate.anomaly.signalVerification?.phone || 'Missing'}
+                          </div>
+
+
+                          {/* Render the rich IPQS results if verified */}
+                          {viewCandidate.phoneData && (
+                            <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-2 gap-y-3 gap-x-2 text-[10px]">
+                              <div>
+                                <span className="text-slate-400 block uppercase font-bold mb-0.5">Line Type</span>
+                                <span className={`font-semibold px-1.5 py-0.5 rounded ${viewCandidate.phoneData.voip ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>
+                                  {viewCandidate.phoneData.lineType} {viewCandidate.phoneData.voip ? '(VOIP)' : ''}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-slate-400 block uppercase font-bold mb-0.5">Fraud Risk</span>
+                                <span className={`font-semibold ${viewCandidate.phoneData.fraudScore > 50 ? 'text-red-500' : 'text-slate-600'}`}>
+                                  {viewCandidate.phoneData.fraudScore} / 100
+                                </span>
+                              </div>
+                              <div className="col-span-2">
+                                <span className="text-slate-400 block uppercase font-bold mb-0.5">Carrier Data</span>
+                                <span className="text-slate-600 font-medium">
+                                  {viewCandidate.phoneData.carrier} ({viewCandidate.phoneData.region}, {viewCandidate.phoneData.country})
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+
                      </div>
                    </div>
                  </div>
@@ -717,7 +949,7 @@ export default function App() {
 }
 
 
-// Helper component for modal signal grid
+// Helper component for standard modal signal grid
 function SignalBox({ icon, label, value }) {
  const isVerified = (value||'').toLowerCase().includes('verified') || (value||'').toLowerCase().includes('found') || (value||'').toLowerCase().includes('standard');
  const isFlagged = (value||'').toLowerCase().includes('missing') || (value||'').toLowerCase().includes('suspicious') || (value||'').toLowerCase().includes('not found') || (value||'').toLowerCase().includes('sketchy');
