@@ -41,3 +41,48 @@ if (user && db) {
 }
 
 This ensures the user can continue testing the application in the Canvas even if cloud storage is temporarily unavailable.
+
+
+This code is the foundation for a tool called **RecruitAI | Unified Parser**. It’s a sophisticated recruitment dashboard designed to automate the initial screening of candidates using Large Language Models (LLMs) and fraud detection APIs.
+
+Think of it as an "AI Gatekeeper" for hiring managers. Here is a breakdown of what it actually does:
+
+### 1. The Core Workflow: "Paste to Score"
+The primary function is to take raw resume text and turn it into structured data.
+* **Bulk Analysis:** You can add multiple candidates to a `parseQueue`.
+* **AI Scoring:** It sends resume text to the **Groq API** (using the Llama 3.3 70B model). The AI acts as a technical recruiter, scoring the candidate (0–100) against specific criteria like "Docker," "AWS," or "TypeScript."
+* **Automatic Summaries:** It generates a 1–2 sentence "fit summary" so you don't have to read the whole resume immediately.
+
+### 2. The "Anomaly" & Fraud Detection
+This is more than just a resume scanner; it has a built-in "trust" layer:
+* **Red Flag Detection:** The AI specifically looks for "suspiciously perfect wording," conflicting dates, or missing info.
+* **Phone Verification:** It integrates with **IPQualityScore (IPQS)**. It can check if a phone number is valid and, more importantly, if it’s a **VOIP number** (often used by scammers or bots).
+* **Consistency Checks:** It assigns a "Consistency Level" (High, Medium, or Low) based on the resume's internal logic.
+
+### 3. Smart Criteria Management
+Instead of manually typing out what you're looking for, the code includes a feature to **generate criteria from a Job Description (JD)**. 
+* You paste a JD, and the AI extracts the top 5–8 skills and assigns them "weights" (importance levels) automatically.
+
+### 4. Data & Infrastructure
+The app handles data storage and security on the fly:
+* **Real-time Database:** It uses **Firebase Firestore** to save candidate reports. When a candidate is analyzed, the data is pushed to the cloud and immediately appears on the dashboard for all users.
+* **State Persistence:** It saves your API keys (`Groq` and `IPQS`) in your browser’s `localStorage`, so you don't have to re-enter them every time you open the app.
+
+---
+
+### Tech Stack Overview
+
+| Component | Technology | Purpose |
+| :--- | :--- | :--- |
+| **Frontend** | React (Hooks) | UI Logic and State management. |
+| **Styling** | Tailwind CSS | Layout and "Slate" themed design. |
+| **Icons** | Lucide-React | Visual indicators (Shields, Users, Graphs). |
+| **Backend** | Firebase | Auth (Anonymous/Token) and Firestore (NoSQL database). |
+| **AI Engine** | Groq (Llama 3.3) | High-speed resume parsing and skill scoring. |
+| **Verification** | IPQualityScore | Phone fraud and VOIP detection. |
+
+### Summary of UI Tabs
+* **Dashboard:** A birds-eye view table of all screened candidates, their match scores, and "Anomaly" ratings.
+* **Parse Resume:** The "Input" area where you paste raw text and trigger the AI analysis.
+* **Settings:** Where you manage your API keys and fine-tune the skills/weights the AI uses for scoring.
+
